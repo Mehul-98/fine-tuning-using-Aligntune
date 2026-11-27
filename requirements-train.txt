@@ -1,0 +1,25 @@
+# Training stack for the Linux GPU container. Keep strict pins only on the
+# AlignTune-managed TRL/transformers/torch triad; let pip resolve everything else.
+# Top-level — the day*.py scripts import these directly:
+aligntune==0.1.35
+torch==2.13.0
+transformers==5.23.0
+trl==1.7.1
+peft==0.21.3
+mlflow==3.18.0
+datasets==5.2.0
+accelerate==1.16.0
+scikit-learn==1.9.1
+sentencepiece==0.2.3
+safetensors==0.8.0
+
+# Needed by the pipeline shim (S3 I/O from day scripts):
+boto3
+# CLI used by the Argo workflow steps to shuttle data/adapters between pods (aws s3 cp):
+awscli
+
+# Nice-to-have for AlignTune's eval helpers (bert_score, rouge). Drop if a wheel
+# is slow to resolve and we'll test without them:
+rouge-score==0.1.2
+bert-score==0.3.13
+# cache-bust: 1795722547
