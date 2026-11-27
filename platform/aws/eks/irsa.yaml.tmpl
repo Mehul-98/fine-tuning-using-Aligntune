@@ -1,0 +1,46 @@
+apiVersion: eksctl.io/v1alpha5
+kind: ClusterConfig
+
+metadata:
+  name: __CLUSTER_NAME__
+  region: us-east-1
+
+iam:
+  withOIDC: true
+  serviceAccounts:
+    - metadata:
+        name: pipeline
+        namespace: argo
+      attachPolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: ["s3:ListBucket", "s3:GetBucketLocation"]
+            Resource: ["arn:aws:s3:::__BUCKET__"]
+          - Effect: Allow
+            Action: ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:AbortMultipartUpload"]
+            Resource: ["arn:aws:s3:::__BUCKET__/*"]
+    - metadata:
+        name: mlflow
+        namespace: mlflow
+      attachPolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: ["s3:ListBucket", "s3:GetBucketLocation"]
+            Resource: ["arn:aws:s3:::__BUCKET__"]
+          - Effect: Allow
+            Action: ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:AbortMultipartUpload"]
+            Resource: ["arn:aws:s3:::__BUCKET__/mlflow/*"]
+    - metadata:
+        name: serve
+        namespace: serve
+      attachPolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: ["s3:ListBucket", "s3:GetBucketLocation"]
+            Resource: ["arn:aws:s3:::__BUCKET__"]
+          - Effect: Allow
+            Action: ["s3:GetObject"]
+            Resource: ["arn:aws:s3:::__BUCKET__/runs/*"]

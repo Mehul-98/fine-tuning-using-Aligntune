@@ -1,0 +1,77 @@
+# Existing-VPC mode: eksctl creates NO VPC, subnet, route table, gateway or NAT. It only reads the VPC you name.
+# The subnet lines come from aws/.rendered/subnets.yaml, which aws/vpc-check.sh writes. Nothing in the VPC is changed or tagged.
+apiVersion: eksctl.io/v1alpha5
+kind: ClusterConfig
+
+metadata:
+  name: __CLUSTER_NAME__
+  region: us-east-1
+  version: "__EKS_VERSION__"
+  tags:
+    project: aligntune
+    owner: mehul
+    expires: "__EXPIRES__"
+
+vpc:
+  id: "__VPC_ID__"
+  subnets:
+    __SUBNET_KIND__:
+__SUBNET_LINES__
+  clusterEndpoints:
+    publicAccess: true
+    privateAccess: true
+  publicAccessCIDRs: ["__MY_IP__/32"]
+
+autoModeConfig:
+  enabled: false
+
+iam:
+  withOIDC: true
+
+addons:
+  - name: vpc-cni
+  - name: kube-proxy
+  - name: coredns
+  - name: metrics-server
+  - name: aws-ebs-csi-driver
+    wellKnownPolicies:
+      ebsCSIController: true
+
+cloudWatch:
+  clusterLogging:
+    enableTypes: ["audit", "authenticator"]
+    logRetentionInDays: 7
+
+managedNodeGroups:
+  - name: cpu
+    instanceType: t3.large
+    desiredCapacity: 2
+    minSize: 2
+    maxSize: __CPU_MAX_NODES__
+    availabilityZones: ["__AZ1__"]
+    privateNetworking: __PRIVATE_NETWORKING__
+    volumeSize: 60
+    volumeType: gp3
+    labels:
+      role: cpu
+    tags:
+      project: aligntune
+
+  - name: gpu-a10g
+    instanceType: __GPU_INSTANCE_TYPE__
+    desiredCapacity: 0
+    minSize: 0
+    maxSize: __GPU_MAX_NODES__
+    availabilityZones: ["__AZ1__"]
+    privateNetworking: __PRIVATE_NETWORKING__
+    volumeSize: 150
+    volumeType: gp3
+    labels:
+      role: gpu
+    taints:
+      - key: nvidia.com/gpu
+        value: present
+        effect: NoSchedule
+    tags:
+      project: aligntune
+      ttl-hours: "6"

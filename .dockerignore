@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+mlruns/
+mlflow.db*
+out/
+results/
+pool_runs/
+data/
+*.log
+.git/

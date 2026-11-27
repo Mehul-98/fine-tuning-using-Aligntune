@@ -1,0 +1,95 @@
+# ---------- Python ----------
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg
+*.egg-info/
+.eggs/
+build/
+dist/
+pip-wheel-metadata/
+.Python
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+
+# ---------- Virtual envs ----------
+.venv/
+venv/
+env/
+ENV/
+
+# ---------- Editors / OS ----------
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# ---------- Secrets / account-specific ----------
+# ALERT_EMAIL, EXPECTED_ACCOUNT_ID — personal values for your sandbox
+platform/aws/local.env
+# Written by 00-preflight.sh from your account's Service Quotas values
+platform/aws/quota.env
+# Rendered templates contain your account id, VPC id, subnet ids, home IP CIDR
+platform/aws/.rendered/
+# Also catch legacy/alternate locations in case the tree moves
+aws/local.env
+aws/quota.env
+aws/.rendered/
+# Anything named like a secret / credentials file
+*.pem
+*.key
+*.p12
+.env
+.env.*
+!.env.example
+
+# ---------- MLflow (sqlite backend + local artifact store) ----------
+mlflow.db
+mlflow.db-journal
+mlflow.d
+mlruns/
+
+# ---------- Training artifacts (regenerable from scripts) ----------
+# LoRA adapters, merged weights, checkpoints
+out/
+# day4_eval.py outputs
+results/
+# eval runs over the pool split (fed into day5_make_pairs.py)
+pool_runs/
+# day3 smoke outputs
+smoke/
+
+# ---------- Data (regenerable from seeded scripts) ----------
+# Keep the manifests (they carry SHA256s + leakage checks) and the tiny Day-3 file.
+data/*
+!data/manifest.json
+!data/dpo_manifest.json
+!data/.gitkeep
+# Day-3 smoke dataset — small, seeded, kept in the repo
+!tickets_tiny.jsonl
+
+# ---------- Logs ----------
+*.log
+# The named log files at repo root
+logs_dpo_day5.txt
+run.log
+sft_day4.log
+
+# ---------- Misc ----------
+# Rendered Jinja/sed outputs anywhere
+*.rendered.yaml
+*.rendered.json
+# Kubernetes/Helm render output
+.rendered/
+# Temporary files from reaper tests, etc.
+*.tmp
+*.bak

@@ -1,0 +1,73 @@
+apiVersion: eksctl.io/v1alpha5
+kind: ClusterConfig
+
+metadata:
+  name: __CLUSTER_NAME__
+  region: us-east-1
+  version: "__EKS_VERSION__"
+  tags:
+    project: aligntune
+    owner: mehul
+    expires: "__EXPIRES__"
+
+availabilityZones: ["__AZ1__", "__AZ2__"]
+
+vpc:
+  nat:
+    gateway: Disable
+  clusterEndpoints:
+    publicAccess: true
+    privateAccess: true
+  publicAccessCIDRs: ["__MY_IP__/32"]
+
+autoModeConfig:
+  enabled: false
+
+iam:
+  withOIDC: true
+
+addons:
+  - name: vpc-cni
+  - name: kube-proxy
+  - name: coredns
+  - name: metrics-server
+  - name: aws-ebs-csi-driver
+    wellKnownPolicies:
+      ebsCSIController: true
+
+cloudWatch:
+  clusterLogging:
+    enableTypes: ["audit", "authenticator"]
+    logRetentionInDays: 7
+
+managedNodeGroups:
+  - name: cpu
+    instanceType: t3.large
+    desiredCapacity: 2
+    minSize: 2
+    maxSize: __CPU_MAX_NODES__
+    availabilityZones: ["__AZ1__"]
+    volumeSize: 60
+    volumeType: gp3
+    labels:
+      role: cpu
+    tags:
+      project: aligntune
+
+  - name: gpu-a10g
+    instanceType: __GPU_INSTANCE_TYPE__
+    desiredCapacity: 0
+    minSize: 0
+    maxSize: __GPU_MAX_NODES__
+    availabilityZones: ["__AZ1__"]
+    volumeSize: 150
+    volumeType: gp3
+    labels:
+      role: gpu
+    taints:
+      - key: nvidia.com/gpu
+        value: present
+        effect: NoSchedule
+    tags:
+      project: aligntune
+      ttl-hours: "6"

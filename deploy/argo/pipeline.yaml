@@ -1,0 +1,330 @@
+# End-to-end Day 4 + Day 5 pipeline on EKS.
+# One image (requirements-train.txt stack), two node groups (cpu + gpu-a10g), shared S3 for intermediate
+# artifacts (Argo artifact-repositories ConfigMap handles log archival separately).
+#
+# S3 layout (all under s3://${BUCKET}/runs/${RUN_ID}/):
+#   data/           prepare-data output  (tickets_train/eval/pool.jsonl + manifest.json)
+#   sft/            sft output           (adapter_model.safetensors + adapter_config.json + README.md)
+#   sft-merged/     merge output         (full merged model, DPO's starting point and reference)
+#   pool-sft-day4/  eval-pool output     (predictions + failures JSONL on the pool split)
+#   pairs/          make-pairs output    (dpo_pairs.jsonl + dpo_pairs_meta.jsonl + dpo_manifest.json)
+#   dpo/            dpo output           (adapter)
+#   eval-sft/       eval-sft output      (results JSON + predictions + failures)
+#   eval-dpo/       eval-dpo output      (same shape)
+#   gate/           gate output          (day5_paired.py text output)
+#
+# DAG:
+#   prepare-data --> sft --> eval-sft ------------\
+#                     \--> merge ----\             -> gate
+#                      \-> eval-pool  -> make-pairs -> dpo --> eval-dpo -/
+#
+# Submit:  argo -n argo submit --from WorkflowTemplate/aligntune-pipeline \
+#            --parameter run-id=first-$(date +%s) \
+#            --parameter image=$TRAIN_IMAGE \
+#            --parameter s3-bucket=aligntune-$ACCOUNT_ID-us-east-1 \
+#            --watch
+# Pre-req: aws/gpu-up.sh 1   (managed node group doesn't autoscale; see runbook §8)
+
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: aligntune-pipeline
+  namespace: argo
+spec:
+  serviceAccountName: pipeline      # IRSA: s3://<bucket>/* read/write
+  entrypoint: main
+  arguments:
+    parameters:
+      - name: run-id              # e.g. "first-20261127"
+      - name: image               # 155777995107.dkr.ecr.us-east-1.amazonaws.com/aligntune/train:0.2.YYYYMMDD
+      - name: s3-bucket           # aligntune-155777995107-us-east-1
+
+  # ---------------------------------------------------------------- DAG
+  templates:
+  - name: main
+    dag:
+      tasks:
+      - { name: prepare-data, template: prepare-data-step }
+      - { name: sft,          template: sft-step,        dependencies: [prepare-data] }
+      - { name: eval-sft,     template: eval-sft-step,   dependencies: [sft] }
+      - { name: merge,        template: merge-step,      dependencies: [sft] }
+      - { name: eval-pool,    template: eval-pool-step,  dependencies: [sft] }
+      - { name: make-pairs,   template: make-pairs-step, dependencies: [eval-pool] }
+      - { name: dpo,          template: dpo-step,        dependencies: [merge, make-pairs] }
+      - { name: eval-dpo,     template: eval-dpo-step,   dependencies: [dpo] }
+      - { name: gate,         template: gate-step,       dependencies: [eval-sft, eval-dpo] }
+
+  # ---------------------------------------------------------------- CPU STEPS
+  - name: prepare-data-step
+    nodeSelector: { role: cpu }
+    activeDeadlineSeconds: 900
+    retryStrategy: { limit: 1, retryPolicy: OnError, backoff: { duration: "60s", factor: 2 } }
+    container:
+      image: "{{workflow.parameters.image}}"
+      command: ["bash","-lc"]
+      args:
+      - |
+        set -eo pipefail
+        cd /app
+        python make_tickets_v2.py
+        aws s3 cp --recursive data/ "s3://${BUCKET}/runs/${RUN_ID}/data/"
+      env:
+      - { name: RUN_ID,                     value: "{{workflow.parameters.run-id}}" }
+      - { name: BUCKET,                     value: "{{workflow.parameters.s3-bucket}}" }
+      - { name: AWS_REGION,                 value: "us-east-1" }
+      - { name: AWS_STS_REGIONAL_ENDPOINTS, value: "regional" }
+      - { name: ALIGNTUNE_DEVICE,           value: "cpu" }
+      - { name: MLFLOW_TRACKING_URI,        value: "http://mlflow.mlflow.svc.cluster.local:5000" }
+      - { name: MLFLOW_EXPERIMENT_NAME,     value: "day7-pipeline" }
+      resources:
+        requests: { cpu: "500m", memory: "1Gi" }
+        limits:   { cpu: "2",    memory: "4Gi" }
+
+  - name: eval-sft-step
+    nodeSelector: { role: cpu }
+    activeDeadlineSeconds: 1200
+    retryStrategy: { limit: 1, retryPolicy: OnError, backoff: { duration: "60s", factor: 2 } }
+    container:
+      image: "{{workflow.parameters.image}}"
+      command: ["bash","-lc"]
+      args:
+      - |
+        set -eo pipefail
+        cd /app
+        mkdir -p data out/sft-day4 results
+        aws s3 cp --recursive "s3://${BUCKET}/runs/${RUN_ID}/data/"       data/
+        aws s3 cp --recursive "s3://${BUCKET}/runs/${RUN_ID}/sft/adapter/" out/sft-day4/adapter/
+        python day4_eval.py --name sft-day4 --adapter out/sft-day4/adapter
+        aws s3 cp --recursive results/ "s3://${BUCKET}/runs/${RUN_ID}/eval-sft/"
+      env:
+      - { name: RUN_ID,                     value: "{{workflow.parameters.run-id}}" }
+      - { name: BUCKET,                     value: "{{workflow.parameters.s3-bucket}}" }
+      - { name: AWS_REGION,                 value: "us-east-1" }
+      - { name: AWS_STS_REGIONAL_ENDPOINTS, value: "regional" }
+      - { name: ALIGNTUNE_DEVICE,           value: "cpu" }
+      - { name: MLFLOW_TRACKING_URI,        value: "http://mlflow.mlflow.svc.cluster.local:5000" }
+      - { name: MLFLOW_EXPERIMENT_NAME,     value: "day7-pipeline" }
+      resources:
+        requests: { cpu: "1",   memory: "3Gi" }
+        limits:   { cpu: "2",   memory: "6Gi" }
+
+  - name: merge-step
+    nodeSelector: { role: cpu }
+    activeDeadlineSeconds: 900
+    retryStrategy: { limit: 1, retryPolicy: OnError, backoff: { duration: "60s", factor: 2 } }
+    container:
+      image: "{{workflow.parameters.image}}"
+      command: ["bash","-lc"]
+      args:
+      - |
+        set -eo pipefail
+        cd /app
+        mkdir -p out/sft-day4
+        aws s3 cp --recursive "s3://${BUCKET}/runs/${RUN_ID}/sft/adapter/" out/sft-day4/adapter/
+        python day5_merge_sft.py
+        aws s3 cp --recursive out/sft-day4-merged/ "s3://${BUCKET}/runs/${RUN_ID}/sft-merged/"
+      env:
+      - { name: RUN_ID,                     value: "{{workflow.parameters.run-id}}" }
+      - { name: BUCKET,                     value: "{{workflow.parameters.s3-bucket}}" }
+      - { name: AWS_REGION,                 value: "us-east-1" }
+      - { name: AWS_STS_REGIONAL_ENDPOINTS, value: "regional" }
+      - { name: ALIGNTUNE_DEVICE,           value: "cpu" }   # merge is cheap; save GPU minutes
+      - { name: HF_HOME,                    value: "/root/.cache/huggingface" }
+      # merge is memory-bound, not CPU-bound (one load → merge → save). A low CPU request
+      # lets it schedule alongside the two parallel 1-cpu eval steps on a t3.large pair.
+      resources:
+        requests: { cpu: "200m", memory: "3Gi" }
+        limits:   { cpu: "1",    memory: "6Gi" }
+
+  - name: eval-pool-step
+    nodeSelector: { role: cpu }
+    activeDeadlineSeconds: 1800   # 300 tickets on CPU ≈ 2–3 min; 30 min deadline is huge headroom
+    retryStrategy: { limit: 1, retryPolicy: OnError, backoff: { duration: "60s", factor: 2 } }
+    container:
+      image: "{{workflow.parameters.image}}"
+      command: ["bash","-lc"]
+      args:
+      - |
+        set -eo pipefail
+        cd /app
+        mkdir -p data out/sft-day4 results pool_runs
+        aws s3 cp --recursive "s3://${BUCKET}/runs/${RUN_ID}/data/"       data/
+        aws s3 cp --recursive "s3://${BUCKET}/runs/${RUN_ID}/sft/adapter/" out/sft-day4/adapter/
+        python day4_eval.py --name pool-sft-day4 \
+          --adapter out/sft-day4/adapter \
+          --eval-file data/tickets_pool.jsonl
+        # day5_make_pairs.py reads pool_runs/, not results/ — rename before pushing
+        mv results/pool-sft-day4.json              pool_runs/
+        mv results/pool-sft-day4_predictions.jsonl pool_runs/
+        mv results/pool-sft-day4_failures.jsonl    pool_runs/
+        aws s3 cp --recursive pool_runs/ "s3://${BUCKET}/runs/${RUN_ID}/pool-sft-day4/"
+      env:
+      - { name: RUN_ID,                     value: "{{workflow.parameters.run-id}}" }
+      - { name: BUCKET,                     value: "{{workflow.parameters.s3-bucket}}" }
+      - { name: AWS_REGION,                 value: "us-east-1" }
+      - { name: AWS_STS_REGIONAL_ENDPOINTS, value: "regional" }
+      - { name: ALIGNTUNE_DEVICE,           value: "cpu" }
+      - { name: MLFLOW_TRACKING_URI,        value: "http://mlflow.mlflow.svc.cluster.local:5000" }
+      - { name: MLFLOW_EXPERIMENT_NAME,     value: "day7-pipeline" }
+      resources:
+        requests: { cpu: "1",   memory: "3Gi" }
+        limits:   { cpu: "2",   memory: "6Gi" }
+
+  - name: make-pairs-step
+    nodeSelector: { role: cpu }
+    activeDeadlineSeconds: 600
+    retryStrategy: { limit: 1, retryPolicy: OnError, backoff: { duration: "60s", factor: 2 } }
+    container:
+      image: "{{workflow.parameters.image}}"
+      command: ["bash","-lc"]
+      args:
+      - |
+        set -eo pipefail
+        cd /app
+        mkdir -p data pool_runs
+        aws s3 cp --recursive "s3://${BUCKET}/runs/${RUN_ID}/data/"           data/
+        aws s3 cp --recursive "s3://${BUCKET}/runs/${RUN_ID}/pool-sft-day4/"  pool_runs/
+        # day5_make_pairs.py has an assertion: exits non-zero on LEAKAGE_FAIL.
+        # The retry strategy will NOT re-run on logical failures — only on pod/image errors.
+        python day5_make_pairs.py
+        aws s3 cp data/dpo_pairs.jsonl       "s3://${BUCKET}/runs/${RUN_ID}/pairs/dpo_pairs.jsonl"
+        aws s3 cp data/dpo_pairs_meta.jsonl  "s3://${BUCKET}/runs/${RUN_ID}/pairs/dpo_pairs_meta.jsonl"
+        aws s3 cp data/dpo_manifest.json     "s3://${BUCKET}/runs/${RUN_ID}/pairs/dpo_manifest.json"
+      env:
+      - { name: RUN_ID,                     value: "{{workflow.parameters.run-id}}" }
+      - { name: BUCKET,                     value: "{{workflow.parameters.s3-bucket}}" }
+      - { name: AWS_REGION,                 value: "us-east-1" }
+      - { name: AWS_STS_REGIONAL_ENDPOINTS, value: "regional" }
+      - { name: ALIGNTUNE_DEVICE,           value: "cpu" }
+      resources:
+        requests: { cpu: "500m", memory: "1Gi" }
+        limits:   { cpu: "2",    memory: "4Gi" }
+
+  - name: eval-dpo-step
+    nodeSelector: { role: cpu }
+    activeDeadlineSeconds: 1200
+    retryStrategy: { limit: 1, retryPolicy: OnError, backoff: { duration: "60s", factor: 2 } }
+    container:
+      image: "{{workflow.parameters.image}}"
+      command: ["bash","-lc"]
+      args:
+      - |
+        set -eo pipefail
+        cd /app
+        mkdir -p data out/sft-day4-merged out/dpo-day5 results
+        aws s3 cp --recursive "s3://${BUCKET}/runs/${RUN_ID}/data/"            data/
+        aws s3 cp --recursive "s3://${BUCKET}/runs/${RUN_ID}/sft-merged/"      out/sft-day4-merged/
+        aws s3 cp --recursive "s3://${BUCKET}/runs/${RUN_ID}/dpo/adapter/"     out/dpo-day5/adapter/
+        python day4_eval.py --name dpo-day5 \
+          --base out/sft-day4-merged \
+          --adapter out/dpo-day5/adapter
+        aws s3 cp --recursive results/ "s3://${BUCKET}/runs/${RUN_ID}/eval-dpo/"
+      env:
+      - { name: RUN_ID,                     value: "{{workflow.parameters.run-id}}" }
+      - { name: BUCKET,                     value: "{{workflow.parameters.s3-bucket}}" }
+      - { name: AWS_REGION,                 value: "us-east-1" }
+      - { name: AWS_STS_REGIONAL_ENDPOINTS, value: "regional" }
+      - { name: ALIGNTUNE_DEVICE,           value: "cpu" }
+      - { name: MLFLOW_TRACKING_URI,        value: "http://mlflow.mlflow.svc.cluster.local:5000" }
+      - { name: MLFLOW_EXPERIMENT_NAME,     value: "day7-pipeline" }
+      resources:
+        requests: { cpu: "1",   memory: "3Gi" }
+        limits:   { cpu: "2",   memory: "6Gi" }
+
+  - name: gate-step
+    nodeSelector: { role: cpu }
+    activeDeadlineSeconds: 300
+    retryStrategy: { limit: 1, retryPolicy: OnError, backoff: { duration: "30s", factor: 2 } }
+    container:
+      image: "{{workflow.parameters.image}}"
+      command: ["bash","-lc"]
+      args:
+      - |
+        set -eo pipefail
+        cd /app
+        mkdir -p results
+        aws s3 cp --recursive "s3://${BUCKET}/runs/${RUN_ID}/eval-sft/"  results/
+        aws s3 cp --recursive "s3://${BUCKET}/runs/${RUN_ID}/eval-dpo/"  results/
+        # Paired per-ticket comparison: counts flips and gives an exact sign-test p-value.
+        python day5_paired.py sft-day4 dpo-day5 | tee gate-output.txt
+        aws s3 cp gate-output.txt "s3://${BUCKET}/runs/${RUN_ID}/gate/output.txt"
+      env:
+      - { name: RUN_ID,                     value: "{{workflow.parameters.run-id}}" }
+      - { name: BUCKET,                     value: "{{workflow.parameters.s3-bucket}}" }
+      - { name: AWS_REGION,                 value: "us-east-1" }
+      - { name: AWS_STS_REGIONAL_ENDPOINTS, value: "regional" }
+      - { name: ALIGNTUNE_DEVICE,           value: "cpu" }
+      resources:
+        requests: { cpu: "200m", memory: "512Mi" }
+        limits:   { cpu: "1",    memory: "2Gi" }
+
+  # ---------------------------------------------------------------- GPU STEPS
+  - name: sft-step
+    nodeSelector: { role: gpu }
+    tolerations:
+    - { key: nvidia.com/gpu, operator: Exists, effect: NoSchedule }
+    activeDeadlineSeconds: 3600   # ≤ 1 h — SFT 600 rows × 2 epochs on A10G bf16 is ~1–2 min of GPU
+    retryStrategy: { limit: 1, retryPolicy: OnError, backoff: { duration: "120s", factor: 2 } }
+    container:
+      image: "{{workflow.parameters.image}}"
+      command: ["bash","-lc"]
+      args:
+      - |
+        set -eo pipefail
+        cd /app
+        mkdir -p data out
+        aws s3 cp --recursive "s3://${BUCKET}/runs/${RUN_ID}/data/" data/
+        python day4_sft_train.py
+        aws s3 cp --recursive out/sft-day4/ "s3://${BUCKET}/runs/${RUN_ID}/sft/"
+      env:
+      - { name: RUN_ID,                     value: "{{workflow.parameters.run-id}}" }
+      - { name: BUCKET,                     value: "{{workflow.parameters.s3-bucket}}" }
+      - { name: AWS_REGION,                 value: "us-east-1" }
+      - { name: AWS_STS_REGIONAL_ENDPOINTS, value: "regional" }
+      - { name: ALIGNTUNE_DEVICE,           value: "gpu" }
+      - { name: DEVICE_MAP,                 value: "auto" }
+      - { name: PRECISION,                  value: "bf16" }
+      - { name: HF_HOME,                    value: "/root/.cache/huggingface" }
+      - { name: MLFLOW_TRACKING_URI,        value: "http://mlflow.mlflow.svc.cluster.local:5000" }
+      - { name: MLFLOW_EXPERIMENT_NAME,     value: "day7-pipeline" }
+      resources:
+        requests: { "nvidia.com/gpu": 1, cpu: "6", memory: "24Gi" }
+        limits:   { "nvidia.com/gpu": 1, cpu: "7", memory: "28Gi" }
+
+  - name: dpo-step
+    nodeSelector: { role: gpu }
+    tolerations:
+    - { key: nvidia.com/gpu, operator: Exists, effect: NoSchedule }
+    activeDeadlineSeconds: 7200   # 2 h cap — DPO has no resume in aligntune 0.1.35
+    retryStrategy: { limit: 1, retryPolicy: OnError, backoff: { duration: "120s", factor: 2 } }
+    container:
+      image: "{{workflow.parameters.image}}"
+      command: ["bash","-lc"]
+      args:
+      - |
+        set -eo pipefail
+        cd /app
+        mkdir -p data out/sft-day4-merged out/dpo-day5
+        aws s3 cp --recursive "s3://${BUCKET}/runs/${RUN_ID}/pairs/"       data/
+        aws s3 cp --recursive "s3://${BUCKET}/runs/${RUN_ID}/sft-merged/"  out/sft-day4-merged/
+        python day5_dpo_train.py
+        aws s3 cp --recursive out/dpo-day5/ "s3://${BUCKET}/runs/${RUN_ID}/dpo/"
+      env:
+      - { name: RUN_ID,                     value: "{{workflow.parameters.run-id}}" }
+      - { name: BUCKET,                     value: "{{workflow.parameters.s3-bucket}}" }
+      - { name: AWS_REGION,                 value: "us-east-1" }
+      - { name: AWS_STS_REGIONAL_ENDPOINTS, value: "regional" }
+      - { name: ALIGNTUNE_DEVICE,           value: "gpu" }
+      - { name: DEVICE_MAP,                 value: "auto" }
+      - { name: PRECISION,                  value: "bf16" }
+      - { name: HF_HOME,                    value: "/root/.cache/huggingface" }
+      - { name: DAY5_EPOCHS,                value: "2" }
+      - { name: DAY5_BETA,                  value: "0.1" }
+      - { name: DAY5_LR,                    value: "3e-5" }       # NOT 5e-5: Day 5 §5 observed collapse
+      - { name: DAY5_SFT_WEIGHT,            value: "1.0" }        # mixed sigmoid + sft loss
+      - { name: DAY5_RUN,                   value: "dpo-pipeline" }
+      - { name: MLFLOW_TRACKING_URI,        value: "http://mlflow.mlflow.svc.cluster.local:5000" }
+      - { name: MLFLOW_EXPERIMENT_NAME,     value: "day7-pipeline" }
+      resources:
+        requests: { "nvidia.com/gpu": 1, cpu: "6", memory: "24Gi" }
+        limits:   { "nvidia.com/gpu": 1, cpu: "7", memory: "28Gi" }

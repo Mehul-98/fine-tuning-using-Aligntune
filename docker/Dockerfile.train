@@ -1,0 +1,31 @@
+# [AWS, untested] Training image. One image, one role.
+FROM nvidia/cuda:12.4.1-cudnn-runtime-ubuntu22.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 \
+    HF_HOME=/root/.cache/huggingface \
+    TOKENIZERS_PARALLELISM=false \
+    PATH="/opt/venv/bin:${PATH}" \
+    PURE_TRL_MODE=1 TRL_ONLY_MODE=1 DISABLE_UNSLOTH_FOR_TRL=1
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      software-properties-common ca-certificates curl gnupg git \
+ && add-apt-repository -y ppa:deadsnakes/ppa \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends \
+      python3.12 python3.12-venv python3.12-dev \
+ && rm -rf /var/lib/apt/lists/* \
+ && python3.12 -m venv /opt/venv
+WORKDIR /app
+COPY requirements-train.txt /app/requirements-train.txt
+RUN pip install --upgrade pip \
+ && pip install -r requirements-train.txt
+
+COPY day4_sft_train.py day4_eval.py \
+     day5_merge_sft.py day5_make_pairs.py day5_dpo_train.py day5_paired.py \
+     make_tickets_v2.py /app/
+
+# The container reads inputs from and writes outputs to S3; mounting a local data/ dir is for dev only.
+ENTRYPOINT ["python"]

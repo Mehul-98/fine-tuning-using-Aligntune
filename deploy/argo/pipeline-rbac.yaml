@@ -1,0 +1,32 @@
+# Argo executor permissions for the `pipeline` SA.
+# The SA already carries the eks.amazonaws.com/role-arn annotation (IRSA → S3). It also needs
+# in-cluster RBAC so each workflow pod's executor sidecar can patch its own pod status and
+# create WorkflowTaskResult CRs (how Argo 3.5+ reports step outcomes without pod-exec).
+# Without this, every step fails immediately with:
+#   pods "xxx" is forbidden: User "system:serviceaccount:argo:pipeline" cannot patch resource "pods"
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pipeline-executor
+  namespace: argo
+rules:
+- apiGroups: [""]
+  resources: ["pods", "pods/log"]
+  verbs: ["get", "list", "watch", "patch"]
+- apiGroups: ["argoproj.io"]
+  resources: ["workflowtaskresults"]
+  verbs: ["create", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pipeline-executor
+  namespace: argo
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: pipeline-executor
+subjects:
+- kind: ServiceAccount
+  name: pipeline
+  namespace: argo

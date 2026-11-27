@@ -1,0 +1,228 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: aligntune cost guard - AWS Budget, billing alarms, hourly reaper Lambda
+
+Parameters:
+  AlertEmail:
+    Type: String
+  BudgetUsd:
+    Type: Number
+    Default: 1000
+  CodeBucket:
+    Type: String
+  CodeKey:
+    Type: String
+  GpuTtlHours:
+    Type: Number
+    Default: 6
+  StrayTtlHours:
+    Type: Number
+    Default: 8
+  DryRun:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+  DeployReaper:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: The reaper Lambda, its IAM role, log group and hourly rule. Set false only if an SCP denies one of them. Then check status.sh by hand every day.
+  DeployBudget:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: The AWS Budget with its e-mail alerts. Set false only if an SCP denies budgets:ModifyBudget.
+  DeployAlarms:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: The three billing alarms. The Budget stays on either way.
+
+Conditions:
+  WithReaper: !Equals [!Ref DeployReaper, "true"]
+  WithBudget: !Equals [!Ref DeployBudget, "true"]
+  WithAlarms: !Equals [!Ref DeployAlarms, "true"]
+  WithTopic: !Or [!Equals [!Ref DeployReaper, "true"], !Equals [!Ref DeployAlarms, "true"]]
+
+Resources:
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Condition: WithTopic
+    Properties:
+      TopicName: aligntune-alerts
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref AlertEmail
+
+  Budget:
+    Condition: WithBudget
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        BudgetName: aligntune-total
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit:
+          Amount: !Ref BudgetUsd
+          Unit: USD
+      NotificationsWithSubscribers:
+        - Notification: {NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 250, ThresholdType: ABSOLUTE_VALUE}
+          Subscribers: [{SubscriptionType: EMAIL, Address: !Ref AlertEmail}]
+        - Notification: {NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 500, ThresholdType: ABSOLUTE_VALUE}
+          Subscribers: [{SubscriptionType: EMAIL, Address: !Ref AlertEmail}]
+        - Notification: {NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 650, ThresholdType: ABSOLUTE_VALUE}
+          Subscribers: [{SubscriptionType: EMAIL, Address: !Ref AlertEmail}]
+        - Notification: {NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 800, ThresholdType: ABSOLUTE_VALUE}
+          Subscribers: [{SubscriptionType: EMAIL, Address: !Ref AlertEmail}]
+        - Notification: {NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 900, ThresholdType: ABSOLUTE_VALUE}
+          Subscribers: [{SubscriptionType: EMAIL, Address: !Ref AlertEmail}]
+        - Notification: {NotificationType: FORECASTED, ComparisonOperator: GREATER_THAN, Threshold: 100, ThresholdType: PERCENTAGE}
+          Subscribers: [{SubscriptionType: EMAIL, Address: !Ref AlertEmail}]
+
+  ChargesAlarm250:
+    Condition: WithAlarms
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: aligntune-estimated-charges-250
+      Namespace: AWS/Billing
+      MetricName: EstimatedCharges
+      Dimensions: [{Name: Currency, Value: USD}]
+      Statistic: Maximum
+      Period: 21600
+      EvaluationPeriods: 1
+      Threshold: 250
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+
+  ChargesAlarm500:
+    Condition: WithAlarms
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: aligntune-estimated-charges-500
+      Namespace: AWS/Billing
+      MetricName: EstimatedCharges
+      Dimensions: [{Name: Currency, Value: USD}]
+      Statistic: Maximum
+      Period: 21600
+      EvaluationPeriods: 1
+      Threshold: 500
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+
+  ChargesAlarm800:
+    Condition: WithAlarms
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: aligntune-estimated-charges-800
+      Namespace: AWS/Billing
+      MetricName: EstimatedCharges
+      Dimensions: [{Name: Currency, Value: USD}]
+      Statistic: Maximum
+      Period: 21600
+      EvaluationPeriods: 1
+      Threshold: 800
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+
+  ReaperRole:
+    Condition: WithReaper
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: "sts:AssumeRole"
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: reaper
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - eks:ListClusters
+                  - eks:DescribeCluster
+                  - eks:ListNodegroups
+                  - eks:DescribeNodegroup
+                  - ec2:DescribeInstances
+                  - ec2:DescribeVolumes
+                  - ec2:DescribeAddresses
+                  - ec2:DescribeNatGateways
+                  - elasticloadbalancing:DescribeLoadBalancers
+                  - elasticloadbalancing:DescribeTags
+                Resource: "*"
+              - Effect: Allow
+                Action: eks:UpdateNodegroupConfig
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:eks:${AWS::Region}:${AWS::AccountId}:nodegroup/*"
+              - Effect: Allow
+                Action: ec2:TerminateInstances
+                Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*"
+                Condition:
+                  StringEquals:
+                    "aws:ResourceTag/project": aligntune
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref AlertTopic
+
+  ReaperLogGroup:
+    Condition: WithReaper
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/aligntune-reaper
+      RetentionInDays: 14
+
+  ReaperFunction:
+    Condition: WithReaper
+    Type: AWS::Lambda::Function
+    DependsOn: ReaperLogGroup
+    Properties:
+      FunctionName: aligntune-reaper
+      Runtime: python3.12
+      Handler: reaper.handler
+      Role: !GetAtt ReaperRole.Arn
+      Timeout: 120
+      MemorySize: 128
+      Code:
+        S3Bucket: !Ref CodeBucket
+        S3Key: !Ref CodeKey
+      Environment:
+        Variables:
+          PROJECT_TAG: aligntune
+          TOPIC_ARN: !Ref AlertTopic
+          GPU_TTL_HOURS: !Ref GpuTtlHours
+          STRAY_TTL_HOURS: !Ref StrayTtlHours
+          DRY_RUN: !Ref DryRun
+
+  ReaperSchedule:
+    Condition: WithReaper
+    Type: AWS::Events::Rule
+    Properties:
+      Name: aligntune-reaper-hourly
+      ScheduleExpression: "rate(1 hour)"
+      State: ENABLED
+      Targets:
+        - Id: reaper
+          Arn: !GetAtt ReaperFunction.Arn
+
+  ReaperInvokePermission:
+    Condition: WithReaper
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ReaperFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt ReaperSchedule.Arn
+
+Outputs:
+  TopicArn:
+    Condition: WithTopic
+    Value: !Ref AlertTopic
+  ReaperName:
+    Condition: WithReaper
+    Value: !Ref ReaperFunction

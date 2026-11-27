@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: artifact-repositories
+  namespace: argo
+  annotations:
+    workflows.argoproj.io/default-artifact-repository: aligntune-s3
+data:
+  aligntune-s3: |
+    archiveLogs: true
+    s3:
+      endpoint: s3.us-east-1.amazonaws.com
+      bucket: aligntune-155777995107-us-east-1
+      keyFormat: "argo/{{workflow.name}}/{{pod.name}}"
+      useSDKCreds: true

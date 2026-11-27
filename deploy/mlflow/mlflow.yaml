@@ -1,0 +1,94 @@
+apiVersion: v1
+kind: Secret
+metadata: { name: mlflow-db, namespace: mlflow }
+type: Opaque
+stringData:
+  POSTGRES_USER: mlflow
+  POSTGRES_PASSWORD: change-me-local-only
+  POSTGRES_DB: mlflow
+---
+apiVersion: v1
+kind: Service
+metadata: { name: postgres, namespace: mlflow }
+spec:
+  clusterIP: None
+  selector: { app: postgres }
+  ports: [{ port: 5432, name: postgres }]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: { name: postgres, namespace: mlflow }
+spec:
+  serviceName: postgres
+  replicas: 1
+  selector: { matchLabels: { app: postgres } }
+  template:
+    metadata: { labels: { app: postgres } }
+    spec:
+      nodeSelector: { role: cpu }
+      containers:
+      - name: postgres
+        image: postgres:16.4
+        envFrom: [{ secretRef: { name: mlflow-db } }]
+        ports: [{ containerPort: 5432 }]
+        readinessProbe:
+          exec: { command: ["pg_isready", "-U", "mlflow"] }
+          initialDelaySeconds: 10
+        volumeMounts:
+        - { name: data, mountPath: /var/lib/postgresql/data, subPath: pgdata }
+  volumeClaimTemplates:
+  - metadata: { name: data }
+    spec:
+      accessModes: [ReadWriteOnce]
+      storageClassName: gp3
+      resources: { requests: { storage: 20Gi } }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: mlflow, namespace: mlflow }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: mlflow } }
+  template:
+    metadata: { labels: { app: mlflow } }
+    spec:
+      serviceAccountName: mlflow            # IRSA: can write s3://<bucket>/mlflow/*
+      nodeSelector: { role: cpu }
+      containers:
+      - name: mlflow
+        image: ghcr.io/mlflow/mlflow:v3.18.0
+        command: ["bash","-lc"]
+        args:
+        - |
+          set -e
+          pip install --quiet 'psycopg[binary]' psycopg2-binary boto3
+          exec mlflow server \
+            --host 0.0.0.0 --port 5000 \
+            --workers 2 \
+            --allowed-hosts '*' \
+            --backend-store-uri "postgresql+psycopg2://mlflow:${POSTGRES_PASSWORD}@${POSTGRES_HOST}:5432/mlflow" \
+            --default-artifact-root "s3://${S3_BUCKET}/mlflow"
+        envFrom:
+        - secretRef: { name: mlflow-db }    # supplies POSTGRES_USER, POSTGRES_PASSWORD, POSTGRES_DB
+        env:                                # single env block — fixes the duplicate-key bug
+        - { name: POSTGRES_HOST, value: "postgres.mlflow.svc.cluster.local" }
+        - { name: S3_BUCKET,     value: "aligntune-155777995107-us-east-1" }
+        - { name: AWS_REGION,    value: "us-east-1" }
+        - { name: AWS_STS_REGIONAL_ENDPOINTS, value: "regional" }    # helps IRSA token refresh
+        ports: [{ containerPort: 5000 }]
+        readinessProbe:
+          httpGet: { path: /health, port: 5000 }
+          initialDelaySeconds: 90           # give pip install time to finish
+          periodSeconds: 10
+          failureThreshold: 6               # another 60 s of grace on top
+        resources:
+          requests: { cpu: "200m", memory: "512Mi" }
+          limits:   { cpu: "1",    memory: "3Gi" }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: mlflow, namespace: mlflow }
+spec:
+  type: ClusterIP
+  selector: { app: mlflow }
+  ports: [{ port: 5000, name: http, targetPort: 5000 }]
