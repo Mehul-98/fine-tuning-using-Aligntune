@@ -93,3 +93,4 @@ sft_day4.log
 # Temporary files from reaper tests, etc.
 *.tmp
 *.bak
+._*
