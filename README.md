@@ -116,7 +116,7 @@ aligntune-project/
 
 ---
 
-## Prerequisites your friend needs
+## Prerequisites
 
 Before anything in this repo can run:
 
